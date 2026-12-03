@@ -77,6 +77,10 @@ def http(url, method="GET", ua=DESKTOP_UA, read=True):
 
 # ------------------------------------------------------------- sitemap
 
+class RateLimited(Exception):
+    pass
+
+
 SITEMAP_ERRORS = []  # child sitemaps that failed to load (reported, not fatal)
 
 
@@ -86,11 +90,13 @@ def sitemap_urls(url, seen=None, top=True):
     if url in seen:
         return []
     seen.add(url)
-    for attempt in range(3):
+    for attempt in range(4):
         status, body, _ = http(url)
         if status == 200:
             break
-        time.sleep(10 * (attempt + 1))
+        time.sleep((30 if status == 429 else 10) * (attempt + 1))
+    if status == 429:
+        raise RateLimited(url)
     if status != 200:
         if top:
             raise RuntimeError(f"sitemap {url} returned {status}")
@@ -181,17 +187,28 @@ def find_sitemap(base):
             if line.lower().startswith("sitemap:"):
                 candidates.append(line.split(":", 1)[1].strip())
     candidates += [base + p for p in ("/sitemap_index.xml", "/wp-sitemap.xml", "/sitemap.xml")]
+    limited = status == 429
     for c in dict.fromkeys(candidates):
-        status, body, _ = http(c)
+        for attempt in range(3):
+            status, body, _ = http(c)
+            if status not in (429, 0, 500, 502, 503, 504):
+                break
+            time.sleep(30 * (attempt + 1))
         if status == 200 and b"<loc>" in body:
             return c
+        limited = limited or status == 429
+    if limited:
+        raise RateLimited(base)
     return None
 
 
 def run():
     global SITEMAP_URL
     if SITEMAP_URL and not SITEMAP_URL.endswith(".xml"):
-        found = find_sitemap(SITEMAP_URL)
+        try:
+            found = find_sitemap(SITEMAP_URL)
+        except RateLimited:
+            return 0, {"label": os.environ.get("SITE_LABEL") or SITEMAP_URL, "skipped": "rate limited"}
         if not found:
             return 2, {"label": os.environ.get("SITE_LABEL") or SITEMAP_URL,
                        "fatal": f"No sitemap found at {SITEMAP_URL} (checked robots.txt, "
@@ -209,6 +226,8 @@ def run():
 
     try:
         pages = list(dict.fromkeys(sitemap_urls(SITEMAP_URL)))
+    except RateLimited:
+        return 0, {"label": label, "skipped": "rate limited"}
     except Exception as e:
         return 2, {"label": label, "fatal": f"Could not read the sitemap: {e}"}
 
@@ -424,6 +443,9 @@ def main():
     if result and result.get("rate_limited"):
         print(f"WARNING: the host answered 429 (rate limited) {result['rate_limited']} time(s); "
               "those pages/files were skipped, not counted as broken.")
+    if result and result.get("skipped"):
+        print(f"SKIPPED: {result['label']}: the host rate-limited the checker (429). Not counted as a problem; will retry next hour.")
+        return 0
     if code == 0:
         print(f"OK: {result['label']}: {result['pages_checked']} pages x {len(result['user_agents'])} user agents, "
               f"{result['assets_checked']} CSS/JS files, all 200 ({result['seconds']}s).")
