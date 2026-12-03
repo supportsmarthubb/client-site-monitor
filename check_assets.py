@@ -77,20 +77,30 @@ def http(url, method="GET", ua=DESKTOP_UA, read=True):
 
 # ------------------------------------------------------------- sitemap
 
-def sitemap_urls(url, seen=None):
+SITEMAP_ERRORS = []  # child sitemaps that failed to load (reported, not fatal)
+
+
+def sitemap_urls(url, seen=None, top=True):
     """Follow a sitemap index recursively and return every page URL."""
     seen = seen if seen is not None else set()
     if url in seen:
         return []
     seen.add(url)
-    status, body, _ = http(url)
+    for attempt in range(3):
+        status, body, _ = http(url)
+        if status == 200:
+            break
+        time.sleep(10 * (attempt + 1))
     if status != 200:
-        raise RuntimeError(f"sitemap {url} returned {status}")
+        if top:
+            raise RuntimeError(f"sitemap {url} returned {status}")
+        SITEMAP_ERRORS.append((url, status))
+        return []
     root = ET.fromstring(body)
     ns = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9"}
     pages = []
     for loc in root.findall("s:sitemap/s:loc", ns):
-        pages += sitemap_urls(loc.text.strip(), seen)
+        pages += sitemap_urls(loc.text.strip(), seen, top=False)
     for loc in root.findall("s:url/s:loc", ns):
         pages.append(loc.text.strip())
     return pages
@@ -257,10 +267,11 @@ def run():
         ],
         "affected_pages": affected_pages,
         "page_failures": [{"url": p, "ua": ua, "status": s} for p, ua, s in page_failures],
+        "sitemap_errors": [{"url": u, "status": st} for u, st in SITEMAP_ERRORS],
         "rate_limited": len(rate_limited_pages) + len(rate_limited_assets),
         "seconds": round(time.time() - started, 1),
     }
-    failed = bool(result["bad_assets"] or result["page_failures"])
+    failed = bool(result["bad_assets"] or result["page_failures"] or result["sitemap_errors"])
     return (1 if failed else 0), result
 
 
@@ -269,10 +280,9 @@ def run():
 def summary_text(r):
     if r.get("fatal"):
         return f":warning: {r['label']} asset monitor could not run: {r['fatal']}"
-    lines = [
-        f":rotating_light: {r['label']}: {len(r['bad_assets'])} CSS/JS file(s) failing on "
-        f"{len(r['affected_pages'])} of {r['pages_checked']} sitemap pages."
-    ]
+    lines = [f":rotating_light: {r['label']}: problems found on {r['pages_checked']} sitemap pages checked."]
+    if r["bad_assets"]:
+        lines.append(f"{len(r['bad_assets'])} CSS/JS file(s) failing on {len(r['affected_pages'])} page(s):")
     for a in r["bad_assets"][:15]:
         lines.append(f"• {a['kind'].upper()} {a['status'] or 'no response'}: {a['url']} "
                      f"(used by {a['page_count']} page(s), e.g. {a['example_pages'][0]})")
@@ -282,7 +292,10 @@ def summary_text(r):
         lines.append(f"{len(r['page_failures'])} page load(s) failed, e.g. "
                      f"{r['page_failures'][0]['url']} ({r['page_failures'][0]['ua']}) -> "
                      f"{r['page_failures'][0]['status'] or 'no response'}")
-    lines.append("Likely fix: LiteSpeed Cache > Toolbox > Purge > Purge All, then re-run this check.")
+    for e in r.get("sitemap_errors", []):
+        lines.append(f"Sitemap failed to load: {e['url']} -> {e['status'] or 'no response'} (its pages were not checked)")
+    if r["bad_assets"]:
+        lines.append("Likely fix on WordPress: purge the site cache (LiteSpeed: Toolbox > Purge > Purge All), then re-run this check.")
     run_url = os.environ.get("RUN_URL")
     if run_url:
         lines.append(f"Full report: {run_url}")
