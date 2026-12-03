@@ -1,5 +1,11 @@
 name: CSS/JS asset monitor
 
+# Checks every site listed in sites.json. To add a client, add an entry there:
+#   { "name": "Client name", "sitemap": "https://client.com/sitemap_index.xml" }
+# Optional per site: "slack_var": "SLACK_WEBHOOK_CLIENTX" sends that site's alerts to the
+# webhook stored in the repo variable of that name instead of the default SLACK_WEBHOOK_URL.
+# Optional per site: "mobile": false skips the mobile pass.
+
 on:
   schedule:
     - cron: "17 * * * *"   # every hour at :17 (UTC). GitHub can start it a few minutes late.
@@ -18,9 +24,25 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  sites:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.read.outputs.list }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: read
+        run: echo "list=$(jq -c . sites.json)" >> "$GITHUB_OUTPUT"
+
   check:
+    needs: sites
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        site: ${{ fromJSON(needs.sites.outputs.list) }}
+    name: ${{ matrix.site.name }}
     steps:
       - uses: actions/checkout@v4
 
@@ -30,18 +52,18 @@ jobs:
 
       - name: Check every sitemap page's CSS and JS
         env:
-          SITEMAP_URL: ${{ vars.SITEMAP_URL || 'https://bigpig.site/sitemap_index.xml' }}
-          SITE_LABEL: ${{ vars.SITE_LABEL || 'Big Pig Smart Lighting (bigpig.site)' }}
-          CHECK_MOBILE: "1"
+          SITEMAP_URL: ${{ matrix.site.sitemap }}
+          SITE_LABEL: ${{ matrix.site.name }}
+          CHECK_MOBILE: ${{ matrix.site.mobile == false && '0' || '1' }}
           CONCURRENCY: "8"
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL || vars.SLACK_WEBHOOK_URL }}
-          TEST_ALERT: ${{ inputs.test_alert }}
+          SLACK_WEBHOOK_URL: ${{ (matrix.site.slack_var && vars[matrix.site.slack_var]) || secrets.SLACK_WEBHOOK_URL || vars.SLACK_WEBHOOK_URL }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           ALERT_EMAIL_FROM: ${{ vars.ALERT_EMAIL_FROM }}
           ALERT_EMAIL_TO: ${{ vars.ALERT_EMAIL_TO }}
+          TEST_ALERT: ${{ inputs.test_alert }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python check_assets.py
 
@@ -49,7 +71,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: asset-report
+          name: asset-report-${{ strategy.job-index }}
           path: asset-report.json
           retention-days: 14
           if-no-files-found: ignore

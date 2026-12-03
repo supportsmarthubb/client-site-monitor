@@ -1,5 +1,7 @@
 # Sitemap CSS/JS asset monitor
 
+**Sites checked:** listed in `sites.json`. To add a client website, add one entry with its `name` and `sitemap` URL and commit. Each site runs as its own job, and alerts name the site. All alerts go to the `SLACK_WEBHOOK_URL` repo variable unless a site sets `"slack_var": "OTHER_VARIABLE_NAME"`.
+
 Checks every page in the sitemap once an hour and confirms that every CSS and JS file the page links to returns **200**. This catches the 12/1 failure mode: pages load (200) but point at LiteSpeed combined files that were deleted (404).
 
 ## What it checks
