@@ -19,7 +19,7 @@ Settings come from environment variables (see README.md):
   CHECK_THIRD_PARTY   "1" to also check assets on other domains (default 0)
   CHECK_MOBILE        "1" to also load each page with a mobile user agent
                       (default 1; LiteSpeed can keep a separate mobile cache)
-  CONCURRENCY         parallel requests (default 8)
+  CONCURRENCY         parallel requests (default 3)
   TIMEOUT             seconds per request (default 30)
   SITE_LABEL          name used in alerts (default: sitemap host)
 
@@ -49,7 +49,7 @@ MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
 SITEMAP_URL = os.environ.get("SITEMAP_URL", "").strip()
 CHECK_THIRD_PARTY = os.environ.get("CHECK_THIRD_PARTY", "0") == "1"
 CHECK_MOBILE = os.environ.get("CHECK_MOBILE", "1") == "1"
-CONCURRENCY = int(os.environ.get("CONCURRENCY", "8"))
+CONCURRENCY = int(os.environ.get("CONCURRENCY", "3"))
 TIMEOUT = int(os.environ.get("TIMEOUT", "30"))
 RETRIES = 2  # a failed asset is re-checked this many times before it counts
 
@@ -147,15 +147,17 @@ def page_assets(page_url, html, site_host):
 # --------------------------------------------------------------- check
 
 def check_asset(url):
-    """HEAD first (cheap), fall back to GET, retry before failing."""
+    """HEAD first (cheap), fall back to GET, retry before failing.
+    A 429 (host rate limit) is waited out and, if it persists, reported as
+    rate-limited rather than broken, so it never triggers an alert."""
     status = 0
-    for attempt in range(RETRIES + 1):
+    for attempt in range(RETRIES + 2):
         status, _, _ = http(url, method="HEAD", read=False)
         if status in (405, 403, 501) or status == 0:
             status, _, _ = http(url, method="GET")
         if status == 200:
             return status
-        time.sleep(2 * (attempt + 1))
+        time.sleep(15 * (attempt + 1) if status == 429 else 2 * (attempt + 1))
     return status
 
 
@@ -202,17 +204,25 @@ def run():
 
     uas = [("desktop", DESKTOP_UA)] + ([("mobile", MOBILE_UA)] if CHECK_MOBILE else [])
     page_failures = []          # pages that themselves didn't load
+    rate_limited_pages = []     # pages the host refused with 429 (not counted as broken)
     asset_pages = {}            # asset url -> set of "page (ua)" that use it
     asset_kind = {}
 
     def load(job):
         page, (ua_name, ua) = job
-        status, body, _ = http(page, ua=ua)
+        for attempt in range(3):
+            status, body, _ = http(page, ua=ua)
+            if status not in (429, 0, 500, 502, 503, 504):
+                break
+            time.sleep(15 * (attempt + 1))
         return page, ua_name, status, body
 
     jobs = [(p, u) for p in pages for u in uas]
     with cf.ThreadPoolExecutor(CONCURRENCY) as ex:
         for page, ua_name, status, body in ex.map(load, jobs):
+            if status == 429:
+                rate_limited_pages.append(page)
+                continue
             if status != 200:
                 page_failures.append((page, ua_name, status))
                 continue
@@ -222,12 +232,15 @@ def run():
                 asset_kind[url] = kind
 
     bad_assets = {}
+    rate_limited_assets = []
     with cf.ThreadPoolExecutor(CONCURRENCY) as ex:
         futures = {ex.submit(check_asset, u): u for u in asset_pages}
         for f in cf.as_completed(futures):
             u = futures[f]
             s = f.result()
-            if s != 200:
+            if s == 429:
+                rate_limited_assets.append(u)
+            elif s != 200:
                 bad_assets[u] = s
 
     affected_pages = sorted({pg.rsplit(" (", 1)[0] for u in bad_assets for pg in asset_pages[u]})
@@ -244,6 +257,7 @@ def run():
         ],
         "affected_pages": affected_pages,
         "page_failures": [{"url": p, "ua": ua, "status": s} for p, ua, s in page_failures],
+        "rate_limited": len(rate_limited_pages) + len(rate_limited_assets),
         "seconds": round(time.time() - started, 1),
     }
     failed = bool(result["bad_assets"] or result["page_failures"])
@@ -324,6 +338,9 @@ def main():
     if result is not None:
         with open("asset-report.json", "w") as f:
             json.dump(result, f, indent=2)
+    if result and result.get("rate_limited"):
+        print(f"WARNING: the host answered 429 (rate limited) {result['rate_limited']} time(s); "
+              "those pages/files were skipped, not counted as broken.")
     if code == 0:
         print(f"OK: {result['label']}: {result['pages_checked']} pages x {len(result['user_agents'])} user agents, "
               f"{result['assets_checked']} CSS/JS files, all 200 ({result['seconds']}s).")
