@@ -386,14 +386,15 @@ def open_or_update_issue(label, text):
     if existing:
         gh_api("PATCH", f"/issues/{existing['number']}", {"body": body})
         print(f"Updated open issue #{existing['number']}.")
-    else:
-        i = gh_api("POST", "/issues", {"title": issue_title(label), "body": body, "labels": [ISSUE_LABEL]})
-        if i:
-            print(f"Opened issue #{i['number']}: {i['html_url']}")
+        return existing
+    i = gh_api("POST", "/issues", {"title": issue_title(label), "body": body, "labels": [ISSUE_LABEL]})
+    if i:
+        print(f"Opened issue #{i['number']}: {i['html_url']}")
+    return i
 
 
-def close_issue_if_open(label, note):
-    existing = find_open_issue(label)
+def close_issue_if_open(label, note, existing=None):
+    existing = existing or find_open_issue(label)
     if existing:
         gh_api("POST", f"/issues/{existing['number']}/comments", {"body": note})
         gh_api("PATCH", f"/issues/{existing['number']}", {"state": "closed"})
@@ -409,8 +410,12 @@ def main():
                "If any sitemap page's CSS or JS files stop loading, the alert will post here.")
         send_slack(msg)
         tl = f"TEST ({label})"
-        open_or_update_issue(tl, msg)
-        close_issue_if_open(tl, "Test finished, closing.")
+        old = find_open_issue(tl)
+        if old:
+            close_issue_if_open(tl, "Closing the previous test.", old)
+        i = open_or_update_issue(tl, msg)
+        time.sleep(5)
+        close_issue_if_open(tl, "Test finished, closing.", i)
         return 0
     code, result = run()
     if result is not None:
