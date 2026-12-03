@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""
+Sitemap CSS/JS asset monitor.
+
+Loads every URL in a WordPress sitemap (Yoast sitemap_index.xml works),
+pulls every stylesheet and script each page references (including
+LiteSpeed's combined/deferred files and Elementor's generated CSS), and
+checks that each one returns HTTP 200. Alerts Slack and/or email when any
+asset fails, so a page that "loads fine" but points at deleted CSS/JS is
+caught within the hour.
+
+Python 3.9+ standard library only. No pip install needed.
+
+Settings come from environment variables (see README.md):
+  SITEMAP_URL         required, e.g. https://example.com/sitemap_index.xml
+  SLACK_WEBHOOK_URL   optional, Slack Incoming Webhook URL
+  SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, ALERT_EMAIL_FROM,
+  ALERT_EMAIL_TO      optional, email alert (ALERT_EMAIL_TO comma-separated)
+  CHECK_THIRD_PARTY   "1" to also check assets on other domains (default 0)
+  CHECK_MOBILE        "1" to also load each page with a mobile user agent
+                      (default 1; LiteSpeed can keep a separate mobile cache)
+  CONCURRENCY         parallel requests (default 8)
+  TIMEOUT             seconds per request (default 30)
+  SITE_LABEL          name used in alerts (default: sitemap host)
+
+Exit code: 0 all good, 1 failures found, 2 the check itself could not run.
+"""
+
+import concurrent.futures as cf
+import json
+import os
+import smtplib
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from email.message import EmailMessage
+from html.parser import HTMLParser
+
+DESKTOP_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0 Safari/537.36 AssetMonitor/1.0")
+MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+             "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 "
+             "Safari/604.1 AssetMonitor/1.0")
+
+SITEMAP_URL = os.environ.get("SITEMAP_URL", "").strip()
+CHECK_THIRD_PARTY = os.environ.get("CHECK_THIRD_PARTY", "0") == "1"
+CHECK_MOBILE = os.environ.get("CHECK_MOBILE", "1") == "1"
+CONCURRENCY = int(os.environ.get("CONCURRENCY", "8"))
+TIMEOUT = int(os.environ.get("TIMEOUT", "30"))
+RETRIES = 2  # a failed asset is re-checked this many times before it counts
+
+SSL_CTX = ssl.create_default_context()
+
+
+# ---------------------------------------------------------------- HTTP
+
+def http(url, method="GET", ua=DESKTOP_UA, read=True):
+    """Return (status, body_bytes or b'', final_url). status 0 = network error."""
+    req = urllib.request.Request(url, method=method, headers={
+        "User-Agent": ua,
+        "Accept": "*/*",
+        "Accept-Encoding": "identity",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT, context=SSL_CTX) as r:
+            body = r.read() if read else b""
+            return r.status, body, r.geturl()
+    except urllib.error.HTTPError as e:
+        return e.code, b"", url
+    except Exception as e:  # DNS, timeout, TLS, reset
+        return 0, str(e).encode(), url
+
+
+# ------------------------------------------------------------- sitemap
+
+def sitemap_urls(url, seen=None):
+    """Follow a sitemap index recursively and return every page URL."""
+    seen = seen if seen is not None else set()
+    if url in seen:
+        return []
+    seen.add(url)
+    status, body, _ = http(url)
+    if status != 200:
+        raise RuntimeError(f"sitemap {url} returned {status}")
+    root = ET.fromstring(body)
+    ns = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+    pages = []
+    for loc in root.findall("s:sitemap/s:loc", ns):
+        pages += sitemap_urls(loc.text.strip(), seen)
+    for loc in root.findall("s:url/s:loc", ns):
+        pages.append(loc.text.strip())
+    return pages
+
+
+# --------------------------------------------------------- HTML assets
+
+class AssetParser(HTMLParser):
+    """Collects CSS and JS URLs, including lazy/deferred forms."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.assets = []  # (kind, url)
+
+    def handle_starttag(self, tag, attrs):
+        a = {k.lower(): (v or "") for k, v in attrs}
+        if tag == "link":
+            rel = a.get("rel", "").lower()
+            as_ = a.get("as", "").lower()
+            href = a.get("href") or a.get("data-href")
+            if not href:
+                return
+            if "stylesheet" in rel or (("preload" in rel or "prefetch" in rel) and as_ == "style"):
+                self.assets.append(("css", href))
+            elif "modulepreload" in rel or ("preload" in rel and as_ == "script"):
+                self.assets.append(("js", href))
+        elif tag == "script":
+            # LiteSpeed "Delay JS" writes type="litespeed/javascript" data-src="..."
+            src = a.get("src") or a.get("data-src")
+            if src:
+                self.assets.append(("js", src))
+
+
+def page_assets(page_url, html, site_host):
+    p = AssetParser()
+    try:
+        p.feed(html)
+    except Exception:
+        pass
+    out = {}
+    for kind, raw in p.assets:
+        raw = raw.strip()
+        if not raw or raw.startswith(("data:", "blob:", "javascript:")):
+            continue
+        full = urllib.parse.urljoin(page_url, raw)
+        host = urllib.parse.urlparse(full).hostname or ""
+        same_site = host == site_host or host.endswith("." + site_host) or site_host.endswith("." + host)
+        if not same_site and not CHECK_THIRD_PARTY:
+            continue
+        out[full] = kind
+    return out
+
+
+# --------------------------------------------------------------- check
+
+def check_asset(url):
+    """HEAD first (cheap), fall back to GET, retry before failing."""
+    status = 0
+    for attempt in range(RETRIES + 1):
+        status, _, _ = http(url, method="HEAD", read=False)
+        if status in (405, 403, 501) or status == 0:
+            status, _, _ = http(url, method="GET")
+        if status == 200:
+            return status
+        time.sleep(2 * (attempt + 1))
+    return status
+
+
+def run():
+    if not SITEMAP_URL:
+        print("SITEMAP_URL is not set", file=sys.stderr)
+        return 2, None
+    site_host = urllib.parse.urlparse(SITEMAP_URL).hostname
+    if site_host.startswith("www."):
+        site_host = site_host[4:]
+    label = os.environ.get("SITE_LABEL") or site_host
+    started = time.time()
+
+    try:
+        pages = list(dict.fromkeys(sitemap_urls(SITEMAP_URL)))
+    except Exception as e:
+        return 2, {"label": label, "fatal": f"Could not read the sitemap: {e}"}
+
+    uas = [("desktop", DESKTOP_UA)] + ([("mobile", MOBILE_UA)] if CHECK_MOBILE else [])
+    page_failures = []          # pages that themselves didn't load
+    asset_pages = {}            # asset url -> set of "page (ua)" that use it
+    asset_kind = {}
+
+    def load(job):
+        page, (ua_name, ua) = job
+        status, body, _ = http(page, ua=ua)
+        return page, ua_name, status, body
+
+    jobs = [(p, u) for p in pages for u in uas]
+    with cf.ThreadPoolExecutor(CONCURRENCY) as ex:
+        for page, ua_name, status, body in ex.map(load, jobs):
+            if status != 200:
+                page_failures.append((page, ua_name, status))
+                continue
+            html = body.decode("utf-8", "replace")
+            for url, kind in page_assets(page, html, site_host).items():
+                asset_pages.setdefault(url, set()).add(f"{page} ({ua_name})")
+                asset_kind[url] = kind
+
+    bad_assets = {}
+    with cf.ThreadPoolExecutor(CONCURRENCY) as ex:
+        futures = {ex.submit(check_asset, u): u for u in asset_pages}
+        for f in cf.as_completed(futures):
+            u = futures[f]
+            s = f.result()
+            if s != 200:
+                bad_assets[u] = s
+
+    affected_pages = sorted({pg.rsplit(" (", 1)[0] for u in bad_assets for pg in asset_pages[u]})
+    result = {
+        "label": label,
+        "pages_checked": len(pages),
+        "user_agents": [u[0] for u in uas],
+        "assets_checked": len(asset_pages),
+        "bad_assets": [
+            {"url": u, "kind": asset_kind[u], "status": s,
+             "page_count": len({p.rsplit(' (', 1)[0] for p in asset_pages[u]}),
+             "example_pages": sorted(asset_pages[u])[:3]}
+            for u, s in sorted(bad_assets.items(), key=lambda kv: -len(asset_pages[kv[0]]))
+        ],
+        "affected_pages": affected_pages,
+        "page_failures": [{"url": p, "ua": ua, "status": s} for p, ua, s in page_failures],
+        "seconds": round(time.time() - started, 1),
+    }
+    failed = bool(result["bad_assets"] or result["page_failures"])
+    return (1 if failed else 0), result
+
+
+# -------------------------------------------------------------- alerts
+
+def summary_text(r):
+    if r.get("fatal"):
+        return f":warning: {r['label']} asset monitor could not run: {r['fatal']}"
+    lines = [
+        f":rotating_light: {r['label']}: {len(r['bad_assets'])} CSS/JS file(s) failing on "
+        f"{len(r['affected_pages'])} of {r['pages_checked']} sitemap pages."
+    ]
+    for a in r["bad_assets"][:15]:
+        lines.append(f"• {a['kind'].upper()} {a['status'] or 'no response'}: {a['url']} "
+                     f"(used by {a['page_count']} page(s), e.g. {a['example_pages'][0]})")
+    if len(r["bad_assets"]) > 15:
+        lines.append(f"…and {len(r['bad_assets']) - 15} more.")
+    if r["page_failures"]:
+        lines.append(f"{len(r['page_failures'])} page load(s) failed, e.g. "
+                     f"{r['page_failures'][0]['url']} ({r['page_failures'][0]['ua']}) -> "
+                     f"{r['page_failures'][0]['status'] or 'no response'}")
+    lines.append("Likely fix: LiteSpeed Cache > Toolbox > Purge > Purge All, then re-run this check.")
+    run_url = os.environ.get("RUN_URL")
+    if run_url:
+        lines.append(f"Full report: {run_url}")
+    return "\n".join(lines)
+
+
+def send_slack(text):
+    hook = os.environ.get("SLACK_WEBHOOK_URL", "").strip()
+    if not hook:
+        return
+    data = json.dumps({"text": text}).encode()
+    req = urllib.request.Request(hook, data=data, headers={"Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=20, context=SSL_CTX).read()
+        print("Slack alert sent.")
+    except Exception as e:
+        print(f"Slack alert failed: {e}", file=sys.stderr)
+
+
+def send_email(subject, text):
+    host = os.environ.get("SMTP_HOST", "").strip()
+    to = [x.strip() for x in os.environ.get("ALERT_EMAIL_TO", "").split(",") if x.strip()]
+    if not host or not to:
+        return
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = os.environ.get("ALERT_EMAIL_FROM") or os.environ.get("SMTP_USER", "")
+    msg["To"] = ", ".join(to)
+    msg.set_content(text)
+    port = int(os.environ.get("SMTP_PORT", "587"))
+    try:
+        if port == 465:
+            s = smtplib.SMTP_SSL(host, port, context=SSL_CTX, timeout=30)
+        else:
+            s = smtplib.SMTP(host, port, timeout=30)
+            s.starttls(context=SSL_CTX)
+        if os.environ.get("SMTP_USER"):
+            s.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASSWORD", ""))
+        s.send_message(msg)
+        s.quit()
+        print("Email alert sent.")
+    except Exception as e:
+        print(f"Email alert failed: {e}", file=sys.stderr)
+
+
+def main():
+    code, result = run()
+    if result is not None:
+        with open("asset-report.json", "w") as f:
+            json.dump(result, f, indent=2)
+    if code == 0:
+        print(f"OK: {result['pages_checked']} pages x {len(result['user_agents'])} user agents, "
+              f"{result['assets_checked']} CSS/JS files, all 200 ({result['seconds']}s).")
+        return 0
+    text = summary_text(result) if result else "Asset monitor could not run (SITEMAP_URL missing)."
+    print(text)
+    send_slack(text)
+    send_email(f"[ALERT] {result['label'] if result else 'site'}: CSS/JS files failing", text)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
