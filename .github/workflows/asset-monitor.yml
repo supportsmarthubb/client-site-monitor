@@ -54,7 +54,7 @@ jobs:
         env:
           SITEMAP_URL: ${{ matrix.site.sitemap }}
           SITE_LABEL: ${{ matrix.site.name }}
-          CHECK_MOBILE: ${{ matrix.site.mobile == false && '0' || '1' }}
+          CHECK_MOBILE: ${{ format('{0}', matrix.site.mobile) == 'false' && '0' || '1' }}
           CONCURRENCY: "3"
           SLACK_WEBHOOK_URL: ${{ (matrix.site.slack_var && vars[matrix.site.slack_var]) || secrets.SLACK_WEBHOOK_URL || vars.SLACK_WEBHOOK_URL }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
