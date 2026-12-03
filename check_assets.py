@@ -58,8 +58,23 @@ SSL_CTX = ssl.create_default_context()
 
 # ---------------------------------------------------------------- HTTP
 
+# Time budget per site. A host that keeps rate-limiting would otherwise keep the
+# job waiting until GitHub cancels it; past the budget, remaining requests are
+# treated as rate-limited (skipped, never alerted).
+BUDGET_SECONDS = int(os.environ.get("BUDGET_SECONDS", "900"))
+_START = time.time()
+_rate_limit_hits = 0
+
+
+def over_budget():
+    return time.time() - _START > BUDGET_SECONDS or _rate_limit_hits >= 40
+
+
 def http(url, method="GET", ua=DESKTOP_UA, read=True):
     """Return (status, body_bytes or b'', final_url). status 0 = network error."""
+    global _rate_limit_hits
+    if over_budget():
+        return 429, b"", url
     req = urllib.request.Request(url, method=method, headers={
         "User-Agent": ua,
         "Accept": "*/*",
@@ -70,6 +85,8 @@ def http(url, method="GET", ua=DESKTOP_UA, read=True):
             body = r.read() if read else b""
             return r.status, body, r.geturl()
     except urllib.error.HTTPError as e:
+        if e.code == 429:
+            _rate_limit_hits += 1
         return e.code, b"", url
     except Exception as e:  # DNS, timeout, TLS, reset
         return 0, str(e).encode(), url
@@ -173,6 +190,8 @@ def check_asset(url):
             status, _, _ = http(url, method="GET")
         if status == 200:
             return status
+        if over_budget():
+            break
         time.sleep(15 * (attempt + 1) if status == 429 else 2 * (attempt + 1))
     return status
 
@@ -241,7 +260,7 @@ def run():
         page, (ua_name, ua) = job
         for attempt in range(3):
             status, body, _ = http(page, ua=ua)
-            if status not in (429, 0, 500, 502, 503, 504):
+            if status not in (429, 0, 500, 502, 503, 504) or over_budget():
                 break
             time.sleep(15 * (attempt + 1))
         return page, ua_name, status, body
