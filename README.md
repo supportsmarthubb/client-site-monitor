@@ -16,23 +16,14 @@ Checks every page in the sitemap once an hour and confirms that every CSS and JS
 
 With about 279 URLs × 2 user agents, a run takes a few minutes at 8 parallel requests. That is light load, and it is mostly served from cache.
 
-## Setup option A: GitHub Actions (recommended, nothing to host)
+## How it's set up (this repo)
 
-1. Create a **private** GitHub repo, such as `bigpig-asset-monitor`, and add these files:
-   - `check_assets.py`
-   - `.github/workflows/asset-monitor.yml`
-2. In Slack, create an Incoming Webhook for the alert channel (Slack › Apps › Incoming Webhooks, or a Slack app with "Incoming Webhooks" turned on). Copy the URL.
-3. In the repo, go to **Settings › Secrets and variables › Actions**:
-   - **Variables:** `SITEMAP_URL` = `https://<client-domain>/sitemap_index.xml` and `SITE_LABEL` = `Big Pig Smart Lighting`.
-   - **Secrets:** `SLACK_WEBHOOK_URL` = the webhook URL.
-   - Optional email: add the secrets `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER` and `SMTP_PASSWORD`, plus the variables `ALERT_EMAIL_FROM` and `ALERT_EMAIL_TO` (comma-separated). Mailgun's SMTP works for this.
-4. Open **Actions › CSS/JS asset monitor › Run workflow** once to confirm it runs green.
-5. Test the alert: temporarily set `SITEMAP_URL` to a URL that 404s, run it, and confirm Slack gets the message. Then set it back.
-
-Notes:
-- It runs at :17 every hour (UTC). GitHub may start scheduled runs a few minutes late.
-- GitHub turns off scheduled workflows in a repo that has had **no commits for 60 days**. Commit something small every month, or use option B.
-- GitHub also emails whoever last edited the workflow when a run fails, which gives you a second alert channel for free.
+- **Sites:** `sites.json`. Each entry is `{"name": "...", "sitemap": "https://client.com"}`. A plain site address is enough, because the checker finds the sitemap from robots.txt, `/sitemap_index.xml`, `/wp-sitemap.xml` or `/sitemap.xml`. To add or remove a client, edit `sites.json` on GitHub (pencil icon) and commit.
+- **Schedule:** every hour at :17 UTC. Each site runs as its own job, up to 10 at a time.
+- **Alerts:** Slack, through the repo variable `SLACK_WEBHOOK_URL` (Settings › Secrets and variables › Actions › Variables). To send one client's alerts to a different channel, add a variable such as `SLACK_WEBHOOK_ACME` and put `"slack_var": "SLACK_WEBHOOK_ACME"` in that site's entry.
+- **Manual run:** Actions › CSS/JS asset monitor › Run workflow. Tick "Only send a test message" to test Slack only.
+- **Rate limits:** if a host answers 429 (too many requests), the checker waits and retries. A file that is still refused is skipped, not reported as broken, so this doesn't cause false alarms.
+- GitHub turns off scheduled workflows in a repo that has had no commits for 60 days. Commit something small every month.
 
 ## Setup option B: cron on any Linux server
 
