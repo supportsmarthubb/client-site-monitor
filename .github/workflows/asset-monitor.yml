@@ -2,8 +2,8 @@ name: CSS/JS asset monitor
 
 # Checks every site listed in sites.json. To add a client, add an entry there:
 #   { "name": "Client name", "sitemap": "https://client.com/sitemap_index.xml" }
-# Optional per site: "slack_var": "SLACK_WEBHOOK_CLIENTX" sends that site's alerts to the
-# webhook stored in the repo variable of that name instead of the default SLACK_WEBHOOK_URL.
+# Alerts: each broken site gets one GitHub issue (opened on failure, closed on recovery).
+# Subscribe Slack to this repo's issues to see them in a channel.
 # Optional per site: "mobile": false skips the mobile pass.
 
 on:
@@ -18,6 +18,7 @@ on:
 
 permissions:
   contents: read
+  issues: write   # alerts are posted as GitHub issues (no secrets needed)
 
 concurrency:
   group: asset-monitor
@@ -56,7 +57,10 @@ jobs:
           SITE_LABEL: ${{ matrix.site.name }}
           CHECK_MOBILE: ${{ format('{0}', matrix.site.mobile) == 'false' && '0' || '1' }}
           CONCURRENCY: "3"
-          SLACK_WEBHOOK_URL: ${{ (matrix.site.slack_var && vars[matrix.site.slack_var]) || secrets.SLACK_WEBHOOK_URL || vars.SLACK_WEBHOOK_URL }}
+          # Slack webhook only from a secret: secrets are hidden in logs, variables are not.
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GITHUB_TOKEN: ${{ github.token }}
+          SITE_INDEX: ${{ strategy.job-index }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SMTP_USER: ${{ secrets.SMTP_USER }}

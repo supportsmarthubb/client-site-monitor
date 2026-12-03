@@ -341,11 +341,76 @@ def send_email(subject, text):
         print(f"Email alert failed: {e}", file=sys.stderr)
 
 
+# ---------------------------------------------------------- GitHub issues
+# One open issue per broken site: opened when a problem starts, updated while it
+# lasts, closed automatically when the site is healthy again. Needs no secrets
+# (uses the workflow's own GITHUB_TOKEN). Subscribe Slack to the repo's issues to
+# get these in a channel; GitHub also emails repo watchers.
+
+ISSUE_LABEL = "site-alert"
+
+
+def gh_api(method, path, payload=None):
+    token = os.environ.get("GITHUB_TOKEN")
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    if not token or not repo:
+        return None
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}{path}", method=method,
+        data=json.dumps(payload).encode() if payload is not None else None,
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                 "Content-Type": "application/json", "User-Agent": "site-monitor"})
+    try:
+        with urllib.request.urlopen(req, timeout=30, context=SSL_CTX) as r:
+            return json.loads(r.read() or b"null")
+    except Exception as e:
+        print(f"GitHub API {method} {path} failed: {e}", file=sys.stderr)
+        return None
+
+
+def issue_title(label):
+    return f"Site alert: {label}"
+
+
+def find_open_issue(label):
+    issues = gh_api("GET", f"/issues?state=open&labels={ISSUE_LABEL}&per_page=100") or []
+    for i in issues:
+        if i.get("title") == issue_title(label):
+            return i
+    return None
+
+
+def open_or_update_issue(label, text):
+    body = text + "\n\n_This issue closes automatically when the next hourly check passes._"
+    existing = find_open_issue(label)
+    if existing:
+        gh_api("PATCH", f"/issues/{existing['number']}", {"body": body})
+        print(f"Updated open issue #{existing['number']}.")
+    else:
+        i = gh_api("POST", "/issues", {"title": issue_title(label), "body": body, "labels": [ISSUE_LABEL]})
+        if i:
+            print(f"Opened issue #{i['number']}: {i['html_url']}")
+
+
+def close_issue_if_open(label, note):
+    existing = find_open_issue(label)
+    if existing:
+        gh_api("POST", f"/issues/{existing['number']}/comments", {"body": note})
+        gh_api("PATCH", f"/issues/{existing['number']}", {"state": "closed"})
+        print(f"Closed issue #{existing['number']} (site recovered).")
+
+
 def main():
     if os.environ.get("TEST_ALERT") == "true":
+        if os.environ.get("SITE_INDEX", "0") != "0":
+            return 0  # the test alert is sent once, from the first site's job
         label = os.environ.get("SITE_LABEL") or "site"
-        send_slack(f":white_check_mark: Test alert from the {label} asset monitor. "
-                   "If any sitemap page's CSS or JS files stop loading, the alert will post here.")
+        msg = (f":white_check_mark: Test alert from the {label} asset monitor. "
+               "If any sitemap page's CSS or JS files stop loading, the alert will post here.")
+        send_slack(msg)
+        tl = f"TEST ({label})"
+        open_or_update_issue(tl, msg)
+        close_issue_if_open(tl, "Test finished, closing.")
         return 0
     code, result = run()
     if result is not None:
@@ -357,10 +422,14 @@ def main():
     if code == 0:
         print(f"OK: {result['label']}: {result['pages_checked']} pages x {len(result['user_agents'])} user agents, "
               f"{result['assets_checked']} CSS/JS files, all 200 ({result['seconds']}s).")
+        close_issue_if_open(result["label"], f":white_check_mark: Recovered. All {result['pages_checked']} pages "
+                            f"and {result['assets_checked']} CSS/JS files return 200 again.")
         return 0
     text = summary_text(result) if result else "Asset monitor could not run (SITEMAP_URL missing)."
     print(text)
     send_slack(text)
+    if result:
+        open_or_update_issue(result["label"], text)
     send_email(f"[ALERT] {result['label'] if result else 'site'}: CSS/JS files failing", text)
     return code
 
