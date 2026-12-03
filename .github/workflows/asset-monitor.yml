@@ -3,7 +3,12 @@ name: CSS/JS asset monitor
 on:
   schedule:
     - cron: "17 * * * *"   # every hour at :17 (UTC). GitHub can start it a few minutes late.
-  workflow_dispatch: {}     # "Run workflow" button for a manual check
+  workflow_dispatch:        # "Run workflow" button for a manual check
+    inputs:
+      test_alert:
+        description: "Only send a test message to Slack (no site check)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -30,6 +35,7 @@ jobs:
           CHECK_MOBILE: "1"
           CONCURRENCY: "8"
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL || vars.SLACK_WEBHOOK_URL }}
+          TEST_ALERT: ${{ inputs.test_alert }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SMTP_USER: ${{ secrets.SMTP_USER }}

@@ -289,6 +289,11 @@ def send_email(subject, text):
 
 
 def main():
+    if os.environ.get("TEST_ALERT") == "true":
+        label = os.environ.get("SITE_LABEL") or "site"
+        send_slack(f":white_check_mark: Test alert from the {label} asset monitor. "
+                   "If any sitemap page's CSS or JS files stop loading, the alert will post here.")
+        return 0
     code, result = run()
     if result is not None:
         with open("asset-report.json", "w") as f:
