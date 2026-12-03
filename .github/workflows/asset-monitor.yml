@@ -39,7 +39,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 10
       matrix:
         site: ${{ fromJSON(needs.sites.outputs.list) }}
     name: ${{ matrix.site.name }}

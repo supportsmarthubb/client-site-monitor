@@ -159,7 +159,33 @@ def check_asset(url):
     return status
 
 
+def find_sitemap(base):
+    """Given a site address, find its sitemap: robots.txt first, then common paths."""
+    base = base.rstrip("/")
+    candidates = []
+    status, body, _ = http(base + "/robots.txt")
+    if status == 200:
+        for line in body.decode("utf-8", "replace").splitlines():
+            if line.lower().startswith("sitemap:"):
+                candidates.append(line.split(":", 1)[1].strip())
+    candidates += [base + p for p in ("/sitemap_index.xml", "/wp-sitemap.xml", "/sitemap.xml")]
+    for c in dict.fromkeys(candidates):
+        status, body, _ = http(c)
+        if status == 200 and b"<loc>" in body:
+            return c
+    return None
+
+
 def run():
+    global SITEMAP_URL
+    if SITEMAP_URL and not SITEMAP_URL.endswith(".xml"):
+        found = find_sitemap(SITEMAP_URL)
+        if not found:
+            return 2, {"label": os.environ.get("SITE_LABEL") or SITEMAP_URL,
+                       "fatal": f"No sitemap found at {SITEMAP_URL} (checked robots.txt, "
+                                "/sitemap_index.xml, /wp-sitemap.xml, /sitemap.xml)"}
+        print(f"Using sitemap {found}")
+        SITEMAP_URL = found
     if not SITEMAP_URL:
         print("SITEMAP_URL is not set", file=sys.stderr)
         return 2, None
@@ -299,7 +325,7 @@ def main():
         with open("asset-report.json", "w") as f:
             json.dump(result, f, indent=2)
     if code == 0:
-        print(f"OK: {result['pages_checked']} pages x {len(result['user_agents'])} user agents, "
+        print(f"OK: {result['label']}: {result['pages_checked']} pages x {len(result['user_agents'])} user agents, "
               f"{result['assets_checked']} CSS/JS files, all 200 ({result['seconds']}s).")
         return 0
     text = summary_text(result) if result else "Asset monitor could not run (SITEMAP_URL missing)."
