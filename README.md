@@ -19,7 +19,7 @@ With about 279 URLs × 2 user agents, a run takes a few minutes at 8 parallel re
 ## How it's set up (this repo)
 
 - **Sites:** `sites.json`. Each entry is `{"name": "...", "sitemap": "https://client.com"}`. A plain site address is enough, because the checker finds the sitemap from robots.txt, `/sitemap_index.xml`, `/wp-sitemap.xml` or `/sitemap.xml`. To add or remove a client, edit `sites.json` on GitHub (pencil icon) and commit.
-- **Schedule:** every hour at :17 UTC. Each site runs as its own job, up to 10 at a time.
+- **Schedule:** every hour at :43 UTC. Each site runs as its own job, up to 10 at a time.
 - **Alerts:** each broken site gets one GitHub issue titled "Site alert: <site>". It's updated while the problem lasts and closed automatically when the site passes again. To get these in Slack, install the GitHub app in Slack and run `/github subscribe supportsmarthubb/client-site-monitor issues` in the alert channel. GitHub also emails you about new issues. If a `SLACK_WEBHOOK_URL` repo **secret** exists, alerts also post through it. Webhooks are never read from variables, because variables show in public logs.
 - **Manual run:** Actions › CSS/JS asset monitor › Run workflow. Tick "Only send a test message" to test Slack only.
 - **Rate limits:** if a host answers 429 (too many requests), the checker waits and retries. A file that is still refused is skipped, not reported as broken, so this doesn't cause false alarms.
