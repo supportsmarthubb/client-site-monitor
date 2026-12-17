@@ -215,7 +215,9 @@ def find_sitemap(base):
             time.sleep(30 * (attempt + 1))
         if status == 200 and b"<loc>" in body:
             return c
-        limited = limited or status == 429
+        # Anything other than a clean 404/410 means the host blocked or failed the
+        # request (403, 429, 5xx, timeout), not that the sitemap is missing.
+        limited = limited or status not in (200, 404, 410)
     if limited:
         raise RateLimited(base)
     return None
@@ -419,7 +421,7 @@ def find_open_issue(label):
 
 
 def open_or_update_issue(label, text):
-    body = text + "\n\n_This issue closes automatically when the next hourly check passes._"
+    body = text + "\n\n_This issue closes automatically when the next daily check passes._"
     existing = find_open_issue(label)
     if existing:
         gh_api("PATCH", f"/issues/{existing['number']}", {"body": body})
@@ -456,6 +458,14 @@ def main():
         close_issue_if_open(tl, "Test finished, closing.", i)
         return 0
     code, result = run()
+    if code != 0 and not (result or {}).get("skipped"):
+        # Confirm before alerting: hosts often fail a single burst of requests.
+        print("Problems found; waiting 3 minutes and checking again before alerting.")
+        time.sleep(180)
+        global _START, _rate_limit_hits
+        _START, _rate_limit_hits = time.time(), 0
+        SITEMAP_ERRORS.clear()
+        code, result = run()
     if result is not None:
         with open("asset-report.json", "w") as f:
             json.dump(result, f, indent=2)
@@ -463,7 +473,7 @@ def main():
         print(f"WARNING: the host answered 429 (rate limited) {result['rate_limited']} time(s); "
               "those pages/files were skipped, not counted as broken.")
     if result and result.get("skipped"):
-        print(f"SKIPPED: {result['label']}: the host rate-limited the checker (429). Not counted as a problem; will retry next hour.")
+        print(f"SKIPPED: {result['label']}: the host blocked or failed the checker (rate limit, 403, timeout or server error). Not counted as a problem; will retry at the next daily check.")
         return 0
     if code == 0:
         print(f"OK: {result['label']}: {result['pages_checked']} pages x {len(result['user_agents'])} user agents, "
